@@ -1,0 +1,122 @@
+# Tests an APK on several emulators, one persona each, with free AI models.
+# The APK arrives encrypted as a release asset; results leave encrypted.
+name: APK test
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release holding app.apk.enc (made by the tool)
+        required: true
+      personas:
+        description: Android personas from personas.json (comma-separated, or all)
+        default: "anna,malik"
+      max_steps:
+        description: Steps each persona may take
+        default: "60"
+      notes:
+        description: What the app is and what to look out for (given to the AI)
+        default: ""
+      skip:
+        description: Words of controls the robot must never press (comma-separated)
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - id: p
+        env: { PERSONAS: "${{ inputs.personas }}" }
+        run: echo "matrix=$(python3 tester/plan.py "$PERSONAS")" >> "$GITHUB_OUTPUT"
+
+  models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Check the free AI models (key, model name, image support)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: python3 tester/check_models.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: model-check, path: model-check.txt, if-no-files-found: ignore, retention-days: 7 }
+
+  test:
+    needs: [plan, models]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Get and decrypt the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p app.apk.enc
+          openssl enc -d -aes-256-cbc -pbkdf2 -in app.apk.enc -out app.apk -pass env:ARTIFACT_PASSPHRASE
+          rm app.apk.enc
+      - run: pip install -q pillow
+      - name: Device profile (falls back to pixel_6)
+        id: profile
+        env: { WANTED: "${{ matrix.profile }}" }
+        run: |
+          if "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" list device -c 2>/dev/null | grep -qx "$WANTED"; then echo "profile=$WANTED" >> "$GITHUB_OUTPUT"
+          else echo "profile=pixel_6" >> "$GITHUB_OUTPUT"; fi
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Emulator + agent
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          PERSONA: ${{ matrix.persona }}
+          FONT_SCALE: ${{ matrix.font_scale }}
+          THEME: ${{ matrix.theme }}
+          LOCALE: ${{ matrix.locale }}
+          LAT: ${{ matrix.lat }}
+          LNG: ${{ matrix.lng }}
+          MAX_STEPS: ${{ inputs.max_steps }}
+          NOTES: ${{ inputs.notes }}
+          SKIP_WORDS: ${{ inputs.skip }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: ${{ steps.profile.outputs.profile }}
+          ram-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash tester/run_persona.sh
+      - name: Encrypt results
+        if: always()
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+          PERSONA: ${{ matrix.persona }}
+        run: |
+          mkdir -p results/"$PERSONA" results.enc
+          tar czf - -C results "$PERSONA" | openssl enc -aes-256-cbc -pbkdf2 -out "results.enc/$PERSONA.tgz.enc" -pass env:ARTIFACT_PASSPHRASE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.persona }}
+          path: results.enc/
+          retention-days: 7
